@@ -30,8 +30,32 @@ interface TokenCacheEntry {
   expiresAt: number
 }
 
+/**
+ * Cache + in-flight map live on `globalThis` on purpose. A plain module-level
+ * `Map` is discarded by `next dev` on every recompile and is not shared across
+ * the separate route-handler / server-component bundles in production, so it
+ * would be empty most of the time and cause the CRA `/auth/token` endpoint to be
+ * hit on nearly every request. Keying off the global object keeps the token
+ * cached for its real lifetime.
+ */
+interface PrTokenGlobals {
+  cache: Map<string, TokenCacheEntry>
+  inflight: Map<string, Promise<PublicRecordsTokenResult>>
+}
+
+const globalForPrAuth = globalThis as typeof globalThis & {
+  __snhPublicRecordsTokenGlobals?: PrTokenGlobals
+}
+
+const prAuthGlobals: PrTokenGlobals = (globalForPrAuth.__snhPublicRecordsTokenGlobals ??= {
+  cache: new Map<string, TokenCacheEntry>(),
+  inflight: new Map<string, Promise<PublicRecordsTokenResult>>(),
+})
+
 // Keyed by `${baseUrl}|${apiKey}` so changing either re-fetches.
-const tokenCache = new Map<string, TokenCacheEntry>()
+const tokenCache = prAuthGlobals.cache
+// Dedupes concurrent cache misses into a single `/auth/token` call.
+const inflightRequests = prAuthGlobals.inflight
 
 export type PublicRecordsAuthSource = 'env-token' | 'api-key' | null
 
@@ -81,6 +105,21 @@ export async function getPublicRecordsToken(): Promise<PublicRecordsTokenResult>
     return { token: cached.token, source: 'api-key' }
   }
 
+  // Collapse concurrent cache misses into a single token request.
+  const existing = inflightRequests.get(cacheKey)
+  if (existing) return existing
+
+  const request = fetchApiKeyToken(env, cacheKey).finally(() => {
+    inflightRequests.delete(cacheKey)
+  })
+  inflightRequests.set(cacheKey, request)
+  return request
+}
+
+async function fetchApiKeyToken(
+  env: ReturnType<typeof getServerEnv>,
+  cacheKey: string,
+): Promise<PublicRecordsTokenResult> {
   try {
     const res = await fetch(`${env.publicRecordsApiBaseUrl}${TOKEN_PATH}`, {
       method: 'POST',

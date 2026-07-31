@@ -27,8 +27,34 @@ interface TokenCacheEntry {
   expiresAt: number
 }
 
-// Keyed by `${domain}|${audience}|${clientId}` so changing any of them re-fetches.
-const tokenCache = new Map<string, TokenCacheEntry>()
+/**
+ * Cache + in-flight map are stashed on `globalThis` on purpose.
+ *
+ * A plain module-level `Map` is NOT durable here: `next dev` throws away module
+ * state on every recompile/fast-refresh, and in production route handlers and
+ * server components are separate bundles that would each get their own copy. In
+ * both cases the cache is effectively empty most of the time, so every request
+ * re-mints an Auth0 M2M token and we blow past the monthly token quota. Keying
+ * off the global object survives HMR and is shared across bundles in one process.
+ */
+interface AuthTokenGlobals {
+  cache: Map<string, TokenCacheEntry>
+  inflight: Map<string, Promise<AccessTokenResult>>
+}
+
+const globalForAuth = globalThis as typeof globalThis & {
+  __snhAuthTokenGlobals?: AuthTokenGlobals
+}
+
+const authGlobals: AuthTokenGlobals = (globalForAuth.__snhAuthTokenGlobals ??= {
+  cache: new Map<string, TokenCacheEntry>(),
+  inflight: new Map<string, Promise<AccessTokenResult>>(),
+})
+
+const tokenCache = authGlobals.cache
+// Keyed by `${domain}|${audience}|${clientId}`. Dedupes concurrent cache misses
+// so a burst of requests triggers ONE `/oauth/token` call, not one per request.
+const inflightRequests = authGlobals.inflight
 
 // Refresh a little before actual expiry to avoid using a token mid-flight.
 const EXPIRY_BUFFER_MS = 60 * 1000
@@ -64,6 +90,21 @@ export async function getAccessToken(): Promise<AccessTokenResult> {
     return { token: cached.token, source: 'client-credentials' }
   }
 
+  // Collapse concurrent cache misses into a single token request.
+  const existing = inflightRequests.get(cacheKey)
+  if (existing) return existing
+
+  const request = fetchClientCredentialsToken(env, cacheKey).finally(() => {
+    inflightRequests.delete(cacheKey)
+  })
+  inflightRequests.set(cacheKey, request)
+  return request
+}
+
+async function fetchClientCredentialsToken(
+  env: ReturnType<typeof getServerEnv>,
+  cacheKey: string,
+): Promise<AccessTokenResult> {
   try {
     const res = await fetch(`${env.authDomain}/oauth/token`, {
       method: 'POST',
